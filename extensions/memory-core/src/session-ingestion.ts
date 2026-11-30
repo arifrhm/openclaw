@@ -145,10 +145,12 @@ export function sessionIngestionSourceFromCorpus(
   ) {
     return null;
   }
-  const scope =
-    entry.transcriptSource === "sqlite"
-      ? `${entry.agentId}:${sessionPath}`
-      : buildSessionScope(entry.agentId, entry.sessionId);
+  const canonical =
+    entry.transcriptSource === "sqlite" || entry.artifactKind === "archive-artifact";
+  const legacyScope = buildSessionScope(entry.agentId, entry.sessionId);
+  const scope = canonical
+    ? buildSessionScope(entry.agentId, path.posix.join("sessions", entry.agentId, entry.sessionId))
+    : legacyScope;
   return {
     agentId: entry.agentId,
     absolutePath: entry.sessionFile,
@@ -162,11 +164,7 @@ export function sessionIngestionSourceFromCorpus(
       sessionId: entry.sessionId,
       ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
     },
-    ...(entry.transcriptSource === "sqlite"
-      ? {
-          legacyScope: buildSessionScope(entry.agentId, entry.sessionId),
-        }
-      : {}),
+    ...(canonical ? { legacyScope } : {}),
     buildOptions: {
       sessionKind: "interactive",
       ...(entry.transcriptSource === "sqlite"
@@ -431,6 +429,7 @@ async function scanSessionEntryLines(
   startIndex: number,
   previous?: SessionIngestionFileState,
 ) {
+  const storedHashes = new Set(params.seenMessages[params.source.scope] ?? []);
   const start = (): {
     seen: Set<string>;
     legacySeen?: Set<string>;
@@ -438,7 +437,7 @@ async function scanSessionEntryLines(
     progressBlockIndex?: number;
     scannedEndIndex: number;
   } => ({
-    seen: new Set(params.seenMessages[params.source.scope] ?? []),
+    seen: new Set(storedHashes),
     legacySeen: params.source.legacyScope
       ? new Set(params.seenMessages[params.source.legacyScope] ?? [])
       : undefined,
@@ -455,7 +454,8 @@ async function scanSessionEntryLines(
     }
     // Lines arrive in order; candidates stop at the first line after the cap.
     state.scannedEndIndex = index + 1;
-    const snippet = normalizeSessionCorpusSnippet(page.lines[offset] ?? "");
+    const line = page.lines[offset] ?? "";
+    const snippet = normalizeSessionCorpusSnippet(line);
     if (snippet.length < SESSION_INGESTION_MIN_SNIPPET_CHARS) {
       return;
     }
@@ -479,11 +479,16 @@ async function scanSessionEntryLines(
       return;
     }
     const basis = timestampMs > 0 ? `ts:${Math.floor(timestampMs)}` : `line:${lineNumber}`;
-    const hash = hashSessionMessageId(`${params.source.scope}\n${basis}\n${snippet}`);
+    const prefix = `${params.source.scope}\n${basis}\n`;
+    const hash = hashSessionMessageId(prefix + line);
     const legacyHash = params.source.legacyScope
       ? hashSessionMessageId(`${params.source.legacyScope}\n${basis}\n${snippet}`)
       : undefined;
-    if (state.seen.has(hash) || (legacyHash && state.legacySeen?.has(legacyHash))) {
+    if (
+      state.seen.has(hash) ||
+      (legacyHash && state.legacySeen?.has(legacyHash)) ||
+      (line !== snippet && storedHashes.has(hashSessionMessageId(prefix + snippet)))
+    ) {
       return;
     }
     state.candidates.push({

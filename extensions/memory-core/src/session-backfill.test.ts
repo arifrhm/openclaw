@@ -87,6 +87,34 @@ afterEach(() => {
 });
 
 describe("runSessionBackfill", () => {
+  it("stages one copy of a restored turn without dropping distinct turns", async () => {
+    const workspaceDir = await createIsolatedWorkspace("restored-overlap-");
+    const first = ownerMessage("Keep the voltmeter on the top shelf.");
+    const repeated = ownerMessage(first.content, "2026-02-01T10:01:00.000Z");
+    const prefix = "Shared long message prefix. ".repeat(12);
+    await seedCanonicalTranscript("restored", [first, repeated, ownerMessage(prefix + "live")]);
+    await writeTranscript(
+      path.join(
+        resolveSessionTranscriptsDirForAgent("main"),
+        "restored.jsonl.reset.2026-02-01T12-00-00.000Z",
+      ),
+      [first, repeated, ownerMessage(prefix + "archived")],
+    );
+    await seedCanonicalTranscript("other", [first]);
+
+    const result = await runBackfill(workspaceDir, { apply: true });
+    const corpus = await fs.readFile(
+      path.join(workspaceDir, "memory/.dreams/session-corpus/2026-02-01.txt"),
+      "utf8",
+    );
+    expect(result.candidateCount).toBe(5);
+    expect(corpus.trim().split("\n")).toHaveLength(5);
+    expect(corpus.split(first.content)).toHaveLength(4);
+    expect((await runBackfill(workspaceDir)).candidateCount).toBe(0);
+    await runBackfill(workspaceDir, { rollback: true });
+    expect((await runBackfill(workspaceDir)).candidateCount).toBe(5);
+  });
+
   it("keeps REM preview mode mutually exclusive with apply", async () => {
     const workspaceDir = await createIsolatedWorkspace("rem-apply-");
 

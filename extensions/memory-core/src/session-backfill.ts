@@ -160,7 +160,7 @@ async function collectSessionBackfillCandidates(params: {
   timezone?: string;
   drain?: SessionBackfillDrain;
 }) {
-  const candidates: SessionIngestionCandidate[] = [];
+  const candidates = new Map<string, SessionIngestionCandidate>();
   const scans = new Map<string, SessionBackfillScan>();
   const perFileCap = resolveSessionIngestionFileCap(params.sources.length);
 
@@ -213,14 +213,16 @@ async function collectSessionBackfillCandidates(params: {
     }
     scans.set(sourceKey, pending);
     let count = 0;
-    for (const candidate of pending.byTime.values()) {
-      candidates.push(candidate);
+    for (const [key, candidate] of pending.byTime) {
+      if (!candidates.has(key)) {
+        candidates.set(key, candidate);
+      }
       if (++count === perFileCap) {
         break;
       }
     }
   }
-  const selected = candidates
+  const selected = [...candidates.values()]
     .toSorted(compareSessionBackfillCandidates)
     .slice(0, SESSION_INGESTION_MAX_MESSAGES_PER_SWEEP);
   const byDay = new Map<string, SessionIngestionCandidate[]>();
@@ -477,15 +479,20 @@ async function executeSessionBackfillBatchCore(
     .map((day) => ({ day, candidates: collected.byDay.get(day) ?? [] }));
   const days = selectedDays.map((entry) => summarizeDay(entry.day, entry.candidates));
   const candidateCount = days.reduce((sum, day) => sum + day.candidateCount, 0);
-  const selectedHashes = selectedDays.flatMap((day) =>
+  const selectedKeys = selectedDays.flatMap((day) =>
     day.candidates.map((candidate) => candidate.hash),
   );
+  const consumed: SessionIngestionCandidate[] = [];
   const nextFiles = { ...state.files };
   let hasMore = false;
   for (const scan of collected.scans.values()) {
-    for (const hash of selectedHashes) {
-      scan.byTime.delete(hash);
-      scan.byLine.delete(hash);
+    for (const key of selectedKeys) {
+      const candidate = scan.byTime.get(key);
+      if (candidate) {
+        consumed.push(candidate);
+        scan.byTime.delete(key);
+        scan.byLine.delete(key);
+      }
     }
     hasMore ||= scan.byTime.size > 0;
     scan.fileState = {
@@ -519,14 +526,12 @@ async function executeSessionBackfillBatchCore(
   if (params.apply) {
     await recordSessionBackfillRewindBatch({
       workspaceDir,
-      candidates: selectedDays.flatMap((day) =>
-        day.candidates.map((candidate) => ({
-          contentIndex: candidate.contentIndex,
-          hash: candidate.hash,
-          scope: candidate.scope,
-          stateKey: candidate.stateKey,
-        })),
-      ),
+      candidates: consumed.map(({ contentIndex, hash, scope, stateKey }) => ({
+        contentIndex,
+        hash,
+        scope,
+        stateKey,
+      })),
     });
     if (selectedDays.length > 0) {
       stagedEntries = await applySessionBackfillDays({
@@ -537,16 +542,14 @@ async function executeSessionBackfillBatchCore(
       });
     }
     const nextSeenMessages = { ...state.seenMessages };
-    for (const { candidates } of selectedDays) {
-      const hashesByScope = new Map<string, string[]>();
-      for (const candidate of candidates) {
-        const hashes = hashesByScope.get(candidate.scope) ?? [];
-        hashes.push(candidate.hash);
-        hashesByScope.set(candidate.scope, hashes);
-      }
-      for (const [scope, hashes] of hashesByScope) {
-        nextSeenMessages[scope] = mergeTrackedMessageHashes(nextSeenMessages[scope] ?? [], hashes);
-      }
+    const hashesByScope = new Map<string, string[]>();
+    for (const candidate of consumed) {
+      const hashes = hashesByScope.get(candidate.scope) ?? [];
+      hashes.push(candidate.hash);
+      hashesByScope.set(candidate.scope, hashes);
+    }
+    for (const [scope, hashes] of hashesByScope) {
+      nextSeenMessages[scope] = mergeTrackedMessageHashes(nextSeenMessages[scope] ?? [], hashes);
     }
     await writeSessionIngestionState(workspaceDir, {
       ...state,
